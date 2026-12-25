@@ -1,3 +1,4 @@
+#include "weather_icons.h"
 #include <ESP8266WiFi.h>
 #include <WiFiClient.h>
 #include <cstring>
@@ -5,8 +6,6 @@
 #include "heweather.h"
 //#define debug 1;
 //#define debug2 1;
-char client_cert[] = "E";
-char client_key[] = "E";
 
 extern float global_voltage;
 
@@ -16,19 +15,7 @@ heweatherclient::heweatherclient(const char* Serverurl,const char* langstring)
   lang=langstring;
   }
 byte heweatherclient::getMeteoconIcon(int weathercodeindex) {
-  if(weathercodeindex==0) return 12;
-  if(weathercodeindex==1) return 58;
-  if(weathercodeindex==2) return 58;
-  if(weathercodeindex==3) return 58;
-  if(weathercodeindex==4) return 54;
-  if(weathercodeindex>=5&&weathercodeindex<=18) return 0;
-  if(weathercodeindex>=19&&weathercodeindex<=32) return 19;
-  if(weathercodeindex>=33&&weathercodeindex<=36)   return 16;
-  if(weathercodeindex>=37&&weathercodeindex<=40)   return 16;
-  if(weathercodeindex==41) return 37;
-  if(weathercodeindex==42) return 37;
-  if(weathercodeindex==43) return 37;
-  return 17;
+  return weatherIcon(weathercodeindex);
 }
 
 void heweatherclient::whitespace(char c) {
@@ -139,7 +126,7 @@ if(currentParent=="daily")
    if(currentKey=="nongli") nongli=value;
    if(currentKey=="t") t=value;
    if(currentKey=="status") unknown=value;
-  Serial.println("value: " + value);
+
 }
 
 void heweatherclient::endArray() {
@@ -152,7 +139,7 @@ void heweatherclient::endObject() {
 }
 
 void heweatherclient::endDocument() {
-  ////Serial.println("end document. ");
+  documentComplete = true;
 }
 
 void heweatherclient::startArray() {
@@ -163,165 +150,78 @@ void heweatherclient::startObject() {
    ////Serial.println("start object. ");
      currentParent = currentKey;
 }
+namespace {
+String formEncode(const String& input) {
+  const char hex[] = "0123456789ABCDEF";
+  String output;
+  for (unsigned int i=0; i<input.length(); ++i) {
+    const uint8_t c = input[i];
+    if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+        (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.') output += char(c);
+    else { output += '%'; output += hex[c >> 4]; output += hex[c & 15]; }
+  }
+  return output;
+}
+}
+
 void heweatherclient::update()
-{ 
-  uint8_t fingerprint[20] = {0x21,0xac, 0xbb, 0xc2, 0x6b, 0x93, 0x3d,0xa1, 0xf3 ,0x85 ,0x24, 0x14,0x67 ,0x32, 0x98, 0x12, 0xcb, 0x15, 0x32, 0x9c};
-  fingerprint[0]=0x20;//0x22,0x8c, 0xb1, 0xcd, 0xab, 0x23, 0xad,0x27, 0xbf ,0xf3 ,0x24, 0xd4,0x7c ,0xef, 0xed, 0xf5, 0x3d, 0x1e, 0x42, 0x8c
-  fingerprint[1]=0xb4;//8c
-  fingerprint[2]=0x42;//b1
-  fingerprint[3]=0xb3;
-  fingerprint[4]=0x08;
-  fingerprint[5]=0xc9;
-  fingerprint[6]=0x53;
-  fingerprint[7]=0x30;
-  fingerprint[8]=0x75;
-  fingerprint[9]=0x7f;
-  fingerprint[10]=0xdc;
-   fingerprint[11]=0x8d;
-    fingerprint[12]=0x94;
-     fingerprint[13]=0xf4;
-      fingerprint[14]=0x94;
-       fingerprint[15]=0x3b;
-        fingerprint[16]=0x03;
-         fingerprint[17]=0x8a;
-          fingerprint[18]=0x96;
-           fingerprint[19]=0x46;
-  rain=0;
+{
+  timeout = true;
+  documentComplete = false;
+  currentKey = currentParent = "";
+  now_cond_index = now_tmp = tmin_array = tmax_array = "";
+  rain = false;
+  String url(server);
+  if (!url.startsWith("http://") && !url.startsWith("https://")) url = "https://" + url;
+  const int authority = url.indexOf("://") + 3;
+  const int path = url.indexOf('/', authority);
+  if (path < 0) url += "/weather.php";
+  else if (path == int(url.length()) - 1) url += "weather.php";
+
+  WiFiClient plain;
+  BearSSL::WiFiClientSecure secure;
+  // Preserve the legacy pinned server certificate; remove invalid placeholder
+  // client certificates and the unnecessary max-fragment-length probe.
+  static const uint8_t fingerprint[20] = {
+    0x20,0xb4,0x42,0xb3,0x08,0xc9,0x53,0x30,0x75,0x7f,
+    0xdc,0x8d,0x94,0xf4,0x94,0x3b,0x03,0x8a,0x96,0x46
+  };
+  secure.setFingerprint(fingerprint);
+  secure.setTimeout(5000);
+  WiFiClient& client = url.startsWith("https://") ? static_cast<WiFiClient&>(secure) : plain;
+  HTTPClient http;
+  http.useHTTP10(true); // Request an unchunked, connection-close response.
+  http.setReuse(false);
+  http.setTimeout(5000);
+  const char* headers[] = {"Transfer-Encoding"};
+  http.collectHeaders(headers, 1);
+  if (!http.begin(client, url)) return;
+  http.addHeader("Content-Type", "application/x-www-form-urlencoded");
+  const String body = "lut1=" + formEncode(city) + "&lut2=" + formEncode(lang) +
+    "&lut3=" + formEncode(client_name) + "&lut4=" + String(ESP.getChipId()) +
+    "&voltage=" + String(global_voltage) + "&bssid=" + formEncode(bssid) +
+    "&ssid=" + formEncode(ssid) + "&epd_type=" + formEncode(epd_type);
+  const uint32_t started = millis();
+  const int status = http.POST(body);
+  if (status != HTTP_CODE_OK || http.getSize() > 16384 ||
+      http.header("Transfer-Encoding").length() > 0) { http.end(); return; }
   JsonStreamingParser parser;
   parser.setListener(this);
-  int i=0;
-
-  int a,b;
-  a=47+9%2;//48
-  b=49+9%2;
-  for(i=0;i<sizeof(client_key);i++)//0to2 2to0
-  {
-   if(client_key[i]==char(byte(a))) {client_key[i]=char(byte(b));continue;}
-   
-   if(client_key[i]==char(byte(b))) {client_key[i]=char(byte(a));continue;} 
+  WiFiClient* stream = http.getStreamPtr();
+  int received = 0;
+  const int expected = http.getSize();
+  while (millis() - started < 30000 && received < 16384 && !documentComplete &&
+         (stream->connected() || stream->available())) {
+    // Read a bounded batch so a continuously transmitting server cannot bypass
+    // the total request deadline or the watchdog yield.
+    for (int n=0; n<256 && stream->available() && received<16384 && !documentComplete; ++n) {
+      parser.parse(char(stream->read()));
+      ++received;
+    }
+    if (expected >= 0 && received >= expected) break;
+    delay(1);
   }
-
-  // Prepare POST body
-  String get_para = "lut1="+city+"&lut2="+lang+"&lut3="+client_name+"&lut4="+ESP.getChipId()+"&voltage="+global_voltage+"&bssid="+bssid+"&ssid="+ssid+"&epd_type="+epd_type;
-
-  // Detect if `server` is an http URL (e.g. "http://host:port/path") to allow using plain HTTP for local mock server
-  bool use_plain_http = false;
-  char hostbuf[128] = {0};
-  char pathbuf[128] = "/weather.php";
-  const char* host_for_header = server;
-  int port = 443;
-
-  if (strncmp(server, "http://", 7) == 0) {
-    use_plain_http = true;
-    const char* p = server + 7; // skip "http://"
-    const char* slash = strchr(p, '/');
-    if (slash) {
-      int hlen = slash - p;
-      if (hlen > 127) hlen = 127;
-      memcpy(hostbuf, p, hlen);
-      hostbuf[hlen] = '\0';
-      strncpy(pathbuf, slash, 127);
-      pathbuf[127] = '\0';
-    } else {
-      strncpy(hostbuf, p, 127);
-      hostbuf[127] = '\0';
-    }
-    // parse optional port in host (host:port)
-    char* colon = strchr(hostbuf, ':');
-    if (colon) {
-      port = atoi(colon + 1);
-      *colon = '\0';
-    }
-    host_for_header = hostbuf;
-  }
-
-  #ifdef debug
-  Serial.println(get_para);
-  #endif
-
-  int pos = 0;
-  boolean isBody = false;
-  char c;
-
-  if (use_plain_http) {
-    // Use plain TCP client (HTTP) for local mock server
-    WiFiClient client;
-    client.setNoDelay(false);
-    #ifdef debug2
-    Serial.println("Requesting weather (plain HTTP): ");
-    #endif
-    if (!client.connect(hostbuf, port)) {
-      Serial.println("connection failed");
-      timeout = true;
-      return;
-    }
-    client.print(String("POST ") + pathbuf +
-                 " HTTP/1.1\r\n" +
-                 "Host: " + String(host_for_header) + "\r\n" +
-                 "Connection: close\r\n" +
-                 "Content-Type: application/x-www-form-urlencoded\r\n" +
-                 "Content-Length: " + get_para.length() + "\r\n\r\n" +
-                 get_para);
-
-    // read response
-    while(client.connected()) {
-      delay(100);
-      while(client.available()) {
-        c = client.read();
-        Serial.print(c);
-        if (c == '{' || c == '[') isBody = true;
-        if (isBody) parser.parse(c);
-      }
-    }
-  } else {
-    // Use secure client (original behavior)
-    BearSSL::WiFiClientSecure client;
-    client.setFingerprint(fingerprint);
-    BearSSL::X509List client_crt(client_cert);
-    BearSSL::PrivateKey key(client_key);
-    client.setClientRSACert(&client_crt, &key);
-    // probe and connect using configured server name
-    #ifdef debug
-    Serial.println("mfln support:");
-    Serial.println(client.probeMaxFragmentLength(server, 443, 512));
-    #endif
-    if (client.probeMaxFragmentLength(server, 443, 512) == false) { timeout = true; return; }
-    client.setBufferSizes(512,512);
-    #ifdef debug2
-    Serial.println("Updating weather data...");
-    #endif
-    if (!client.connect(server, 443)) {
-      Serial.println("connection failed");
-      timeout = true;
-      return;
-    }
-    #ifdef debug2
-    Serial.println("Requesting weather: ");
-    #endif
-    client.print(String("POST /weather.php")+
-               " HTTP/1.1\r\n" +
-               "Host: " + server + "\r\n" +
-               "Connection: close\r\n" +
-               "Content-Type: application/x-www-form-urlencoded\r\n" +
-               "Content-Length: " + get_para.length() + "\r\n\r\n" +
-               get_para);
-
-    client.setNoDelay(false);
-    while(client.connected()) {
-      delay(500+abs((0)*100000));
-      while(client.available()) {
-        c = client.read();
-        Serial.print(c);
-        if (c == '{' || c == '[') {
-          isBody = true;
-        }
-        if (isBody) {
-          parser.parse(c);
-        }
-      }
-    }
-  }
-  #ifdef debug
-  Serial.printf("Recieved %d bytes of data\n",pos);
-  #endif
-  }
+  timeout = !(documentComplete && now_tmp.length() && now_cond_index.length() &&
+              tmin_array.length() && tmax_array.length());
+  http.end();
+}

@@ -1,3 +1,4 @@
+#include "weather_icons.h"
 #include "FS.h"
 #include "EPD_drive.h"
 #include "EPD_drive_gpio.h"
@@ -212,20 +213,8 @@ void Duck_EPD::SetFont(FONT fontindex)
   
   }
 int Duck_EPD::getIcon(int weathercodeindex) {
-  if(weathercodeindex==0) return 12;
-  if(weathercodeindex==1) return 58;
-  if(weathercodeindex==2) return 58;
-  if(weathercodeindex==3) return 58;
-  if(weathercodeindex==4) return 54;
-  if(weathercodeindex>=5&&weathercodeindex<=18) return 0;
-  if(weathercodeindex>=19&&weathercodeindex<=32) return 19;
-  if(weathercodeindex>=33&&weathercodeindex<=36)   return 5;
-  if(weathercodeindex>=37&&weathercodeindex<=40)   return 16;
-  if(weathercodeindex==41) return 28;
-  if(weathercodeindex==42) return 28;
-  if(weathercodeindex==43) return 28;
-  return 17;
- }
+  return weatherIcon(weathercodeindex);
+}
  void Duck_EPD::DrawWeatherChart(int xmin,int xmax,int ymin,int ymax,int point_n,int show_n,String tmax,String tmin,String code_d,String code_n,String text_d,String text_n,String date,String week)//绘制天气温度变化曲线
  {
   if(tmax==",,,,,")
@@ -247,12 +236,12 @@ int Duck_EPD::getIcon(int weathercodeindex) {
   //Serial.println("003");
   String temp_min[point_n];
   String temp_max[point_n];
-  int j=0,k=0,l=0;
+  int j=0,k=0;
   //分割tmax和tmin
  // //Serial.println(tmax); //Serial.println(tmin);
   ////Serial.println(code_d);
   //Serial.println("004");
-  for(int i=0;i<tmin.length();i++)
+  for(int i=0;i<tmin.length() && j<point_n;i++)
   {
     temp_min[j]+=tmin[i];
    
@@ -260,7 +249,7 @@ int Duck_EPD::getIcon(int weathercodeindex) {
     
     }
     //Serial.println("005");
-  for(int i=0;i<tmax.length();i++)
+  for(int i=0;i<tmax.length() && k<point_n;i++)
   {
    
     temp_max[k]+=tmax[i];    
@@ -270,7 +259,7 @@ int Duck_EPD::getIcon(int weathercodeindex) {
     //Serial.println("006"); 
   j=0;
   //分割code_d
-  for(int i=0;i<code_d.length();i++)
+  for(int i=0;i<code_d.length() && j<point_n;i++)
   {
     code_d_a[j]+=code_d[i];    
     if(code_d.charAt(i)==char(',')) j++;
@@ -278,7 +267,7 @@ int Duck_EPD::getIcon(int weathercodeindex) {
   //分割code_n
   j=0;
   //Serial.println("007");
-  for(int i=0;i<code_n.length();i++)
+  for(int i=0;i<code_n.length() && j<point_n;i++)
   {
     code_n_a[j]+=code_n[i];    
     if(code_n.charAt(i)==char(',')) j++;
@@ -286,7 +275,7 @@ int Duck_EPD::getIcon(int weathercodeindex) {
    //分割text_d
    j=0;
    //Serial.println("008");
-   for(int i=0;i<text_d.length();i++)
+   for(int i=0;i<text_d.length() && j<point_n;i++)
   {
     if(text_d.charAt(i)==char(',')) j++;
     else text_d_a[j]+=text_d[i];    
@@ -294,7 +283,7 @@ int Duck_EPD::getIcon(int weathercodeindex) {
    //分割text_n
    j=0;
    //Serial.println("009");
-   for(int i=0;i<text_n.length();i++)
+   for(int i=0;i<text_n.length() && j<point_n;i++)
   {
     if(text_n.charAt(i)==char(',')) j++;
     else text_n_a[j]+=text_n[i];   
@@ -302,7 +291,7 @@ int Duck_EPD::getIcon(int weathercodeindex) {
   //分割week_n
    j=0;
    //Serial.println("010");
-   for(int i=0;i<week.length();i++)
+   for(int i=0;i<week.length() && j<point_n;i++)
   {
     if(week.charAt(i)==char(',')) j++;
     else week_a[j]+=week[i];   
@@ -330,6 +319,11 @@ int Duck_EPD::getIcon(int weathercodeindex) {
   {
     tmin_x_cord[i]=xmax-((xmax-xmin)*(tmin_a[i]-min_data)/(max_data-min_data));
     tmax_x_cord[i]=xmax-((xmax-xmin)*(tmax_a[i]-min_data)/(max_data-min_data));   
+    }
+  }
+  else {
+    for (int i=0; i<show_n; ++i) {
+      tmin_x_cord[i] = tmax_x_cord[i] = (xmin+xmax)/2;
     }
   }
   //Serial.println("015");
@@ -482,7 +476,7 @@ void Duck_EPD::DrawUTF(int16_t x,int16_t y,byte width,byte height,unsigned char 
 int Duck_EPD::UTFtoUNICODE(unsigned char *code)
 { 
   int i=0;int charcount=0;
-  while(code[i]!='\0')
+  while(code[i]!='\0' && charcount < int(sizeof(UNICODEbuffer)/2)-1)
   { 
     ////Serial.println("current codei");
       ////Serial.println(code[i],HEX);
@@ -563,7 +557,7 @@ void Duck_EPD::DrawUnicodeStr(int16_t x,int16_t y,byte width,byte height,byte st
    }
   
   CurrentCursor=0;
-   byte sizeofsinglechar;
+   int sizeofsinglechar;
   if (height%8==0) sizeofsinglechar=(height/8)*width;
   else sizeofsinglechar=(height/8+1)*width;
   int ymove=0;

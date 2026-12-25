@@ -67,12 +67,12 @@ def logv(msg):
 
 def get_weather_index(weather_text):
     text = (weather_text or "").lower()
+    if "雪" in text: return "36"
     if "晴" in text: return "0"
     if "多云" in text: return "2"
     if "阴" in text: return "4"
     if "霾" in text or "污染" in text: return "10"
     if "雨" in text: return "25"
-    if "雪" in text: return "36"
     if "雾" in text: return "42"
     return ""
 
