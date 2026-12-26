@@ -15,7 +15,7 @@ def load_weather_functions():
     nodes = [n for n in tree.body if isinstance(n, (ast.FunctionDef, ast.ClassDef)) and
              n.name in {'get_weather_index', 'build_weather_json', 'normalize_coordinates', 'WeatherServiceError'}]
     scope = {'datetime': datetime, 'itemgetter': itemgetter, 'math': math,
-             'API_HOST': 'example.invalid'}
+             'API_HOST': 'example.invalid', 'weather_now': datetime.now}
     exec(compile(ast.Module(body=nodes, type_ignores=[]), 'server.py', 'exec'), scope)
     return scope
 

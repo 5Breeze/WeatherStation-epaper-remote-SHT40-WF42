@@ -27,6 +27,8 @@ import os
 import math
 from pathlib import Path
 from datetime import datetime
+from email.utils import formatdate
+from ntp_clock import NtpClock, TimeSyncError, DEFAULT_SERVERS
 import requests
 import jwt
 import lunarcalendar
@@ -51,6 +53,12 @@ def load_private_key():
 
 ISS = config_value("QWEATHER_ISS")
 API_HOST = config_value("QWEATHER_API_HOST").split("://", 1)[-1].rstrip("/")
+CLOCK = NtpClock(servers=config_value("NTP_SERVERS", DEFAULT_SERVERS),
+                 sync_interval=float(config_value("NTP_SYNC_INTERVAL", 3600)),
+                 timeout=float(config_value("NTP_TIMEOUT", 1.5)))
+
+def weather_now():
+    return CLOCK.local_datetime()
 
 class WeatherServiceError(RuntimeError):
     pass
@@ -80,7 +88,8 @@ SUB = config_value("QWEATHER_SUB")
 # ======= 工具函数 =======
 
 def logv(msg):
-    ts = time.strftime('%Y-%m-%d %H:%M:%S', time.localtime())
+    epoch = CLOCK.peek()
+    ts = datetime.fromtimestamp(epoch).strftime('%Y-%m-%d %H:%M:%S') if epoch is not None else datetime.now().strftime('%Y-%m-%d %H:%M:%S') + ' UNSYNCED'
     logging.info(f"[{ts}] {msg}")
 
 
@@ -101,7 +110,10 @@ def try_generate_jwt(private_key, kid, sub, exp_seconds=3000):
                ("QWEATHER_SUB", sub), ("QWEATHER_PRIVATE_KEY", private_key), ("QWEATHER_API_HOST", API_HOST)) if not value]
     if missing:
         raise WeatherServiceError("缺少认证配置：" + ", ".join(missing))
-    now = int(time.time())
+    try:
+        now = int(CLOCK.timestamp())
+    except TimeSyncError as exc:
+        raise WeatherServiceError('NTP 授时失败，未签发 JWT：' + str(exc)) from exc
     payload = {"iss": ISS, "sub": sub, "iat": now - 30, "exp": now + exp_seconds}
     try:
         return jwt.encode(payload, private_key, algorithm="EdDSA", headers={"kid": kid})
@@ -151,7 +163,7 @@ def get_lunar_date():
         from datetime import datetime
 
         # 当前公历日期
-        today = datetime.now()
+        today = weather_now()
         solar = Solar(today.year, today.month, today.day)
 
         # 转换为农历
@@ -261,7 +273,7 @@ def build_weather_json(lut1_coord):
         date_str = day.get('fxDate','')
         if not date_str: continue
         date = datetime.strptime(date_str, "%Y-%m-%d")
-        delta = (date.date() - datetime.now().date()).days
+        delta = (date.date() - weather_now().date()).days
         if delta == 0: weeks.append('今天')
         elif delta == 1: weeks.append('明天')
         else:
@@ -306,9 +318,9 @@ def build_weather_json(lut1_coord):
         message = f"今天{now_text}，适合出行"
     resp['message'] = message
 
-    resp['year'] = datetime.now().strftime('%Y年%m月%d日 %A').replace('Monday','星期一').replace('Tuesday','星期二').replace('Wednesday','星期三').replace('Thursday','星期四').replace('Friday','星期五').replace('Saturday','星期六').replace('Sunday','星期日')
+    resp['year'] = weather_now().strftime('%Y年%m月%d日 %A').replace('Monday','星期一').replace('Tuesday','星期二').replace('Wednesday','星期三').replace('Thursday','星期四').replace('Friday','星期五').replace('Saturday','星期六').replace('Sunday','星期日')
     resp['nongli'] = get_lunar_date()
-    resp['t'] = datetime.now().strftime('DATE: %a,%d %b %Y %H:%M:%S')
+    resp['t'] = weather_now().strftime('DATE: %a,%d %b %Y %H:%M:%S')
     resp['status'] = 'ok'
     return resp
 
@@ -316,6 +328,16 @@ def build_weather_json(lut1_coord):
 # ======= HTTP Handler =======
 class DynamicWeatherHandler(BaseHTTPRequestHandler):
     server_version = "DynamicWeather/1.1"
+
+    def date_time_string(self, timestamp=None):
+        if timestamp is None:
+            timestamp = CLOCK.peek()
+        return formatdate(timeval=timestamp, usegmt=True)
+
+    def log_date_time_string(self):
+        epoch = CLOCK.peek()
+        date = datetime.fromtimestamp(epoch) if epoch is not None else datetime.now()
+        return date.strftime('%d/%b/%Y %H:%M:%S')
 
     def send_json(self, status_code, payload):
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
@@ -380,7 +402,7 @@ class DynamicWeatherHandler(BaseHTTPRequestHandler):
         # 追加写入 request_log.txt
         try:
             with open('request_log.txt','a', encoding='utf-8') as f:
-                f.write(f"[{datetime.now().isoformat()}] lut4={lut4}, bssid={bssid}, ssid={ssid}, raw_lut1={lut1_raw}\n")
+                f.write(f"[{weather_now().isoformat()}] lut4={lut4}, bssid={bssid}, ssid={ssid}, raw_lut1={lut1_raw}\n")
         except Exception as e:
             logv(f"写入 request_log.txt 失败: {e}")
 
@@ -408,12 +430,19 @@ class DynamicWeatherHandler(BaseHTTPRequestHandler):
 
 def run(host='0.0.0.0', port=8010):
     logging.basicConfig(level=logging.INFO, format='%(message)s')
+    try:
+        CLOCK.synchronize(force=True)
+    except TimeSyncError as exc:
+        logging.warning('[ntp] startup time unavailable: %s', exc)
+    CLOCK.start()
     httpd = HTTPServer((host, port), DynamicWeatherHandler)
     logging.info(f"🌤 动态天气服务器已启动：http://{host}:{port} (POST /weather.php)")
     try:
         httpd.serve_forever()
     except KeyboardInterrupt:
         logging.info('Shutting down...')
+    finally:
+        CLOCK.stop()
         httpd.server_close()
 
 
@@ -423,8 +452,13 @@ if __name__ == '__main__':
     parser.add_argument('--port', type=int, default=8010)
     parser.add_argument('--check', action='store_true', help='验证真实天气接口后退出')
     parser.add_argument('--location', default='120.2889,36.3357')
+    parser.add_argument('--sync-time', action='store_true', help='通过 Python NTP 校准应用时间后退出')
     args = parser.parse_args()
-    if args.check:
+    if args.sync_time:
+        logging.basicConfig(level=logging.INFO, format='%(message)s')
+        CLOCK.synchronize(force=True)
+        print(json.dumps(CLOCK.status(), ensure_ascii=False))
+    elif args.check:
         result = build_weather_json(normalize_coordinates(args.location))
         print(json.dumps({"status": result['status'], "city": result['city'], "now": result['now'],
                           "forecast_days": len(result['daily']['tmin'].split(','))}, ensure_ascii=False))
