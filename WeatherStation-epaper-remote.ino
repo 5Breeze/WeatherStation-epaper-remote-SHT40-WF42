@@ -36,7 +36,7 @@ String update_time_range;
 byte showtime = 0; // Legacy configuration response; WF42 uses full refresh only.
 int sleeptime = 60; // Successful weather refresh interval, in minutes.
 const float UTC_OFFSET = 8;                       ///< 时区，北京时间 UTC+8
-const char *server = "http://192.168.31.16:8010"; ///< 提供天气信息的服务器
+const char *server = "http://192.168.0.143"; ///< 提供天气信息的服务器（HTTP 默认 80 端口）
 String client_name = "news";                      ///< 消息用户名设置，news为显示新闻，可以填写自定义用户名，通过duckweather.tk/client.php更新消息
 
 /***************************
