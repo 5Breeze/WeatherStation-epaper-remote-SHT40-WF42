@@ -1,3 +1,5 @@
 .pio/
 __pycache__/
 request_log.txt
+weather_config.json
+ed25519-private.pem

@@ -1,6 +1,8 @@
 # WeatherStation-epaper-remote-SHT40-WF42
 
 > WF42 修复版：联网或服务器请求失败后每小时深睡重试；每次启动尝试刷新；修复雪天图标、7 天预报数组越界及配置保存问题。移除分钟时钟局刷和旧 RTC 跳过刷新逻辑。当前构建、分区要求、行为变化及实机验收步骤见 [修复说明](docs/修复说明.md)。下方为原项目介绍，涉及 WiFiManager、其他屏幕、相框和 EEPROM 的旧说明不适用于此修复版。
+
+> 服务端现改为外部认证配置，补齐 JWT iss，并删除固定 MOCK 天气回退；当前安装及配置方法见 [服务端部署](docs/服务端部署.md)。
 基于ESP8266、WF42电子纸屏、SHT40温湿度传感器的远程气象站项目（代码来源：半糖duck），支持获取空气质量、实时/未来天气数据，并通过WF42电子纸屏展示，配套Python服务端动态生成天气JSON，支持WiFi配置及多语言切换。
 <img width="591" height="410" alt="image" src="https://github.com/user-attachments/assets/0f2adbe9-f8a7-421f-b15a-727fb25dc513" />
 
