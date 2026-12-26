@@ -30,8 +30,6 @@ ADC_MODE(0);
 bool exit_portal = 0;
 String wifi_ssid;
 String wifi_password;
-String epd_type = "wf42";
-byte epd_type_index = 8; // WF42
 byte contrast = 0x15;
 String cdkey;
 String update_time_range;
@@ -340,7 +338,6 @@ void setup()
   }
   // Keep old config files readable, but WF42 uses full weather refresh only.
   if (sleeptime < 60 || sleeptime > 24 * 60) sleeptime = 60;
-  EPD.EPD_Set_Model(8);
   get_batt();
   // Check actual voltage on each boot; never latch a permanent sleep flag.
   if (global_voltage <= 3.6) sleepFor(RETRY_SECONDS);
@@ -486,7 +483,6 @@ void updatedisplay()
   {
     EPD.EPD_init_Full();
     displayInitialized = true;
-    EPD.EPD_Set_Contrast(contrast);
     EPD.EPD_Dis_Full((unsigned char *)EPD.EPDbuffer, 1);
   }
 }
@@ -601,8 +597,6 @@ void handleSaveConfig()
   wifi_ssid = web.arg("wifi_ssid");
   wifi_password = web.arg("wifi_password");
   client_name = web.arg("client_name");
-  epd_type = "wf42";
-  epd_type_index = 8;
   showtime = 0;
   sleeptime = 60 * web.arg("update_interval").toInt();
   if (sleeptime < 60 || sleeptime > 24 * 60) sleeptime = 60;
@@ -618,7 +612,7 @@ void handleSaveConfig()
   doc.clear();
   doc["client_name"] = client_name;
   doc["city"] = city;
-  doc["epd_type"] = epd_type;
+  doc["epd_type"] = "wf42";
   doc["showtime"] = showtime;
   doc["sleeptime"] = sleeptime;
   doc["start_time"] = 0;
@@ -629,7 +623,7 @@ void handleSaveConfig()
   doc["contrast"] = contrast;
   doc["cdkey"] = cdkey;
 
-  doc["epd_type_index"] = epd_type_index;
+  doc["epd_type_index"] = 8; // Legacy config compatibility; no model switch.
 
   File configFile = LittleFS.open("/config.json", "w+");
   if (!configFile)
