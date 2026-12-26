@@ -83,6 +83,7 @@ float global_voltage;
 //传感器检测flag
 uint8_t errorSHT40 = 0;
 bool lowBattery = false;
+bool displayInitialized = false;
 const uint32_t RETRY_SECONDS = 60UL * 60UL;
 const uint32_t WIFI_TIMEOUT_MS = 15000;
 const uint32_t PORTAL_TIMEOUT_MS = 5UL * 60UL * 1000UL;
@@ -291,7 +292,7 @@ uint8_t readRegister(uint8_t reg) {
 // because of a retained RTC counter, low-battery flag, or pending partial refresh.
 void sleepFor(uint32_t seconds)
 {
-  EPD.deepsleep();
+  if (displayInitialized) EPD.deepsleep();
   WiFi.mode(WIFI_OFF);
   // Exceeding the RTC hardware limit can disable timed wake completely.
   const uint64_t requested = uint64_t(seconds) * 1000000ULL;
@@ -368,8 +369,6 @@ void setup()
   heweather.epd_type = "8";
   updateData();
   if (heweather.timeout) sleepFor(RETRY_SECONDS);
-  EPD.EPD_init_Full();
-  EPD.EPD_Set_Contrast(contrast);
   updatedisplay();
 }
 
@@ -486,6 +485,8 @@ void updatedisplay()
   if (heweather.city != "" && heweather.timeout == false)
   {
     EPD.EPD_init_Full();
+    displayInitialized = true;
+    EPD.EPD_Set_Contrast(contrast);
     EPD.EPD_Dis_Full((unsigned char *)EPD.EPDbuffer, 1);
   }
 }
@@ -830,29 +831,8 @@ void StartPortal()
   web.on("/upload", HTTP_POST, []()
          { web.send(200); }, handleFileUpload);
   web.begin();
-// web.setNoDelay(true);
-#if debug
-// Serial.println("Init EPD\n");
-#endif
-  EPD.EPD_Set_Model(epd_type_index);
-  EPD.EPD_init_Full();
-
-  EPD.clearbuffer();
-  EPD.fontscale = 2;
-  EPD.SetFont(FONT12);
-    EPD.DrawUTF(0, 0, "接入点已启动");
-    EPD.DrawUTF(30, 0, "请用手机连接 WIFI :");
-    EPD.DrawUTF(60, 0, "Epaper Weather Station");
-    EPD.DrawUTF(90, 0, "浏览器打开192.168.4.1");
-    EPD.fontscale = 1;
-    long espid = ESP.getChipId();
-    espid = (espid >> (32 - 6)) | (espid << 6);
-    espid ^= 114987395;
-    EPD.DrawUTF(128 - 12, 0, "设备ID" + String(espid));
-  EPD.EPD_Dis_Full((unsigned char *)EPD.EPDbuffer, 1);
-#if debug
-// Serial.println("Web server running");
-#endif
+  // Keep the previous weather visible during configuration and networking.
+  // Only a successfully fetched weather page may initialize/refresh the panel.
   const uint32_t portalStarted = millis();
   while (millis() - portalStarted < PORTAL_TIMEOUT_MS)
   {
