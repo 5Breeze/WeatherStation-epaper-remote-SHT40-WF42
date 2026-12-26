@@ -9,17 +9,14 @@
 
 #include <WiFiClientSecureBearSSL.h>
 #include <ESP8266WiFi.h>
-#include <ESP8266WiFiMulti.h>
 #include <ESP8266HTTPClient.h>
 
 //JsonStreamingParser parser;
 //heweatherListener listener;
 
-static const uint8_t client_key_der[] PROGMEM{0x33,0x33};
-static const uint8_t client_key_der2[] PROGMEM{0x33,0x33};
-static const uint8_t client_cer_der[] PROGMEM={0x33,0x33};
 class heweatherclient: public JsonListener{
 private:
+ bool documentComplete = false;
  String currentKey ;
  String currentParent;
  const char* server;

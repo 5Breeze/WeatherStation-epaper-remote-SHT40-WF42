@@ -1,0 +1,11 @@
+{
+  "QWEATHER_ISS": "YOUR_DEVELOPER_ID",
+  "QWEATHER_SUB": "YOUR_PROJECT_ID",
+  "QWEATHER_KID": "YOUR_CREDENTIAL_ID",
+  "QWEATHER_API_HOST": "YOUR_API_HOST.qweatherapi.com",
+  "QWEATHER_PRIVATE_KEY_FILE": "ed25519-private.pem",
+  "GAODE_KEY": "YOUR_GAODE_KEY",
+  "NTP_SERVERS": ["ntp.aliyun.com", "ntp1.aliyun.com", "ntp2.aliyun.com"],
+  "NTP_SYNC_INTERVAL": 3600,
+  "NTP_TIMEOUT": 1.5
+}

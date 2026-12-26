@@ -4,7 +4,7 @@
 /*********************************************
 
 *********************************************/	
-extern byte HARDWARE_SPI=0;
+byte HARDWARE_SPI=0;
 
  void SPI_Write(unsigned char value)                                    
 {     		

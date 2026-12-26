@@ -6,7 +6,7 @@ dynamic_weather_server.py
 改进点：
  - 支持 lut1 为经纬度("lon,lat") 或地名(如 "Beijing")（会尝试用高德地理编码转经纬度）
  - JWT 生成失败时自动降级为无认证调用（避免因秘钥问题直接失败）
- - 请求失败时使用本地 MOCK_RESPONSE 作为离线回退
+- 请求失败时返回明确错误，避免将固定测试天气作为实时天气
  - 更详细的日志，记录返回的字节数和完整响应（便于排查 "101 bytes" 问题）
  - 将 lut4、bssid、ssid 等写入 request_log.txt
 
@@ -23,69 +23,102 @@ import json
 import logging
 import time
 import argparse
+import os
+import math
+from pathlib import Path
 from datetime import datetime
+from email.utils import formatdate
+from ntp_clock import NtpClock, TimeSyncError, DEFAULT_SERVERS
 import requests
 import jwt
 import lunarcalendar
 from operator import itemgetter
 
 # === 配置区（请按需替换 API KEY / 私钥） ===
-GAODE_KEY = "1c038d4300你的api93a821239b888"
-PRIVATE_KEY = """-----BEGIN PRIVATE KEY-----
-MC4CAQA55DK2VwBCI"你的私钥KEY"zq4112ao+RAKA7YDu7b24PADTxiUzCmm
------END PRIVATE KEY-----"""
-KID = "CC5 你的KID FHYP9"
-SUB = "4A2F 你的KID MDFAB"
+# Private configuration stays beside the script or in environment variables.
+CONFIG_PATH = Path(os.environ.get("WEATHER_CONFIG", str(Path(__file__).with_name("weather_config.json"))))
+CONFIG = json.loads(CONFIG_PATH.read_text(encoding="utf-8-sig")) if CONFIG_PATH.exists() else {}
+
+def config_value(name, default=""):
+    return os.environ.get(name, CONFIG.get(name, default))
+
+def load_private_key():
+    filename = config_value("QWEATHER_PRIVATE_KEY_FILE")
+    if filename:
+        path = Path(filename)
+        if not path.is_absolute():
+            path = CONFIG_PATH.parent / path
+        return path.read_text(encoding="utf-8-sig")
+    return config_value("QWEATHER_PRIVATE_KEY").replace("\\n", "\n")
+
+ISS = config_value("QWEATHER_ISS")
+API_HOST = config_value("QWEATHER_API_HOST").split("://", 1)[-1].rstrip("/")
+CLOCK = NtpClock(servers=config_value("NTP_SERVERS", DEFAULT_SERVERS),
+                 sync_interval=float(config_value("NTP_SYNC_INTERVAL", 3600)),
+                 timeout=float(config_value("NTP_TIMEOUT", 1.5)))
+
+def weather_now():
+    return CLOCK.local_datetime()
+
+class WeatherServiceError(RuntimeError):
+    pass
+
+def normalize_coordinates(value):
+    parts = (value or "").replace("，", ",").split(",")
+    if len(parts) != 2:
+        raise ValueError("坐标必须为经度,纬度")
+    lon, lat = (float(part.strip()) for part in parts)
+    if not math.isfinite(lon) or not math.isfinite(lat):
+        raise ValueError("坐标必须是有限数值")
+    # Correct only an unambiguous reversal; never guess when both axes fit.
+    if abs(lat) > 90 and abs(lat) <= 180 and abs(lon) <= 90:
+        lon, lat = lat, lon
+    if not -180 <= lon <= 180 or not -90 <= lat <= 90:
+        raise ValueError("坐标超出经纬度范围")
+    # QWeather WebAPI v7 accepts coordinates with at most two decimal places.
+    return f"{lon:.2f},{lat:.2f}"
+
+GAODE_KEY = config_value("GAODE_KEY")
+PRIVATE_KEY = load_private_key()
+KID = config_value("QWEATHER_KID")
+SUB = config_value("QWEATHER_SUB")
 
 # 当外部 API 失败时的本地 mock（确保响应结构一致）
-MOCK_RESPONSE = {
-  "now": {"cond":"晴","cond_index":"0","hum":"50","tmp":"10","dir":"东","sc":"1","fl":"10","pcpn":"0.0","vis":"10","pres":"1020"},
-  "city":"北京市朝阳区望京街道",
-  "daily":{
-    "week":"今天,明天,周二,周三,周四,周五,周六",
-    "tmin":"0,1,2,3,4,5,6",
-    "tmax":"10,11,12,13,14,15,16",
-    "code_d_index":"0,0,2,2,4,4,0",
-    "code_n_index":"0,25,25,2,2,0,0",
-    "text_d":"晴,晴,多云,多云,阴,小雨,晴",
-    "text_n":"晴,小雨,小雨,多云,阴,晴,晴",
-    "day":"2025-10-26,2025-10-27,2025-10-28,2025-10-29,2025-10-30,2025-10-31,2025-11-01"
-  },
-  "message":"离线模式：使用本地 MOCK 数据",
-  "year":datetime.now().strftime("%Y年%m月%d日 %A"),
-  "nongli":"乙巳蛇年九月初五",
-  "t":datetime.now().strftime("DATE: %a,%d %b %Y %H:%M:%S"),
-  "status":"ok"
-}
 
 # ======= 工具函数 =======
 
 def logv(msg):
-    ts = time.strftime('%Y-%m-%d %H:%M:%S', time.localtime())
+    epoch = CLOCK.peek()
+    ts = datetime.fromtimestamp(epoch).strftime('%Y-%m-%d %H:%M:%S') if epoch is not None else datetime.now().strftime('%Y-%m-%d %H:%M:%S') + ' UNSYNCED'
     logging.info(f"[{ts}] {msg}")
 
 
 def get_weather_index(weather_text):
     text = (weather_text or "").lower()
+    if "雪" in text: return "36"
     if "晴" in text: return "0"
     if "多云" in text: return "2"
     if "阴" in text: return "4"
     if "霾" in text or "污染" in text: return "10"
     if "雨" in text: return "25"
-    if "雪" in text: return "36"
     if "雾" in text: return "42"
     return ""
 
 
 def try_generate_jwt(private_key, kid, sub, exp_seconds=3000):
+    missing = [name for name, value in (("QWEATHER_ISS", ISS), ("QWEATHER_KID", kid),
+               ("QWEATHER_SUB", sub), ("QWEATHER_PRIVATE_KEY", private_key), ("QWEATHER_API_HOST", API_HOST)) if not value]
+    if missing:
+        raise WeatherServiceError("缺少认证配置：" + ", ".join(missing))
     try:
-        payload = {'iat': int(time.time()) - 30, 'exp': int(time.time()) + exp_seconds, 'sub': sub}
-        headers = {'kid': kid}
-        token = jwt.encode(payload, private_key, algorithm='EdDSA', headers=headers)
-        return token
-    except Exception as e:
-        logv(f"JWT 生成失败，降级为无认证模式：{e}")
-        return None
+        now = int(CLOCK.timestamp())
+    except TimeSyncError as exc:
+        raise WeatherServiceError('NTP 授时失败，未签发 JWT：' + str(exc)) from exc
+    payload = {"iss": ISS, "sub": sub, "iat": now - 30, "exp": now + exp_seconds}
+    try:
+        return jwt.encode(payload, private_key, algorithm="EdDSA", headers={"kid": kid})
+    except Exception as exc:
+        raise WeatherServiceError("JWT 签名失败，请检查私钥格式和 PyJWT/cryptography 依赖") from exc
 
 
 def geocode_place_to_coord(place_name):
@@ -130,7 +163,7 @@ def get_lunar_date():
         from datetime import datetime
 
         # 当前公历日期
-        today = datetime.now()
+        today = weather_now()
         solar = Solar(today.year, today.month, today.day)
 
         # 转换为农历
@@ -147,70 +180,69 @@ def get_lunar_date():
 
         # 农历月份和日期中文
         month_names = ["正", "二", "三", "四", "五", "六", "七", "八", "九", "十", "冬", "腊"]
-        day_prefix = ["初", "十", "廿", "三"]
-        day_names = [""] + [p + "十" if i == 10 else p + "一二三四五六七八九"[i - 1]
-                            for p in day_prefix for i in range(1, 11)]
+        if lunar.day == 10:
+            day_str = "初十"
+        elif lunar.day == 20:
+            day_str = "二十"
+        elif lunar.day == 30:
+            day_str = "三十"
+        else:
+            day_str = ("初", "十", "廿")[(lunar.day - 1) // 10] + "一二三四五六七八九"[(lunar.day - 1) % 10]
 
         # 是否闰月
         month_str = ("闰" if lunar.isleap else "") + month_names[lunar.month - 1] + "月"
-        day_str = day_names[lunar.day]
 
         return f"{gz_year}{shengxiao}年{month_str}{day_str}"
     except Exception as e:
         print(f"农历计算失败：{str(e)}")
-        return "乙巳蛇年九月初五"
+        return "农历暂不可用"
 
 
 
 
 
 def safe_get(url, params=None, headers=None):
+    response = None
     try:
-        r = requests.get(url, params=params, headers=headers, timeout=8)
-        r.raise_for_status()
-        return {"status_code": r.status_code, "data": r.json()}
-    except Exception as e:
-        return {"status_code": None, "error": str(e)}
+        response = requests.get(url, params=params, headers=headers, timeout=8)
+        response.raise_for_status()
+        return {"status_code": response.status_code, "data": response.json()}
+    except Exception as exc:
+        return {"status_code": response.status_code if response is not None else None, "error": str(exc)}
 
 
 # ======= 构建天气 JSON（主逻辑） =======
 
 def build_weather_json(lut1_coord):
-    """lut1_coord: 确保为 'lon,lat' 格式。如果 None 或者请求失败，会返回 MOCK_RESPONSE 作为回退。"""
+    """Return actual weather; fail explicitly instead of presenting synthetic weather."""
     # API endpoints（和风示例）
-    now_url = "https://k552q9ct44.re.qweatherapi.com/v7/weather/now"
-    daily_url = "https://k552q9ct44.re.qweatherapi.com/v7/weather/7d"
-    minutely_url = "https://k552q9ct44.re.qweatherapi.com/v7/minutely/5m"
+    now_url = f"https://{API_HOST}/v7/weather/now"
+    daily_url = f"https://{API_HOST}/v7/weather/7d"
+    minutely_url = f"https://{API_HOST}/v7/minutely/5m"
     # alert 要求 lat/lon 顺序 -> 我们保留 lat,lon 的拼接
-    try:
-        lon, lat = [s.strip() for s in lut1_coord.split(',')]
-    except Exception:
-        logv("构建天气 JSON 失败：lut1_coord 非法")
-        return {**MOCK_RESPONSE, "message": "输入坐标非法，返回离线 MOCK"}
+    lut1_coord = normalize_coordinates(lut1_coord)
+    lon, lat = lut1_coord.split(',')
 
-    alert_url = f"https://k552q9ct44.re.qweatherapi.com/weatheralert/v1/current/{lat}/{lon}"
+    alert_url = f"https://{API_HOST}/weatheralert/v1/current/{lat}/{lon}"
 
     # 先尝试生成 JWT（失败则降级为无认证）
     jwt_token = try_generate_jwt(PRIVATE_KEY, KID, SUB)
     headers = {"Accept-Encoding": "gzip, deflate"}
-    if jwt_token:
-        headers["Authorization"] = f"Bearer {jwt_token}"
+    headers["Authorization"] = f"Bearer {jwt_token}"
 
     params = {"location": f"{lon},{lat}"}
 
     # 1) now
     now_result = safe_get(now_url, params=params, headers=headers)
-    if not now_result.get('data'):
-        logv(f"获取 now 失败: {now_result.get('error')}")
-        return {**MOCK_RESPONSE, "message": "实时接口失败，使用 MOCK"}
+    if not now_result.get('data') or str(now_result['data'].get('code')) != '200' or not now_result['data'].get('now'):
+        raise WeatherServiceError(f"实时天气接口失败 HTTP={now_result.get('status_code')}：{now_result.get('error', now_result.get('data', {}).get('code'))}")
     now_data = now_result['data'].get('now', {})
     now_text = now_data.get('text', '')
 
     # 2) daily
     daily_result = safe_get(daily_url, params=params, headers=headers)
-    if not daily_result.get('data'):
-        logv(f"获取 daily 失败: {daily_result.get('error')}")
-        return {**MOCK_RESPONSE, "message": "预报接口失败，使用 MOCK"}
+    if not daily_result.get('data') or str(daily_result['data'].get('code')) != '200' or not daily_result['data'].get('daily'):
+        raise WeatherServiceError(f"天气预报接口失败 HTTP={daily_result.get('status_code')}：{daily_result.get('error', daily_result.get('data', {}).get('code'))}")
 
     # 3) alert
     alert_result = safe_get(alert_url, headers=headers)
@@ -241,7 +273,7 @@ def build_weather_json(lut1_coord):
         date_str = day.get('fxDate','')
         if not date_str: continue
         date = datetime.strptime(date_str, "%Y-%m-%d")
-        delta = (date.date() - datetime.now().date()).days
+        delta = (date.date() - weather_now().date()).days
         if delta == 0: weeks.append('今天')
         elif delta == 1: weeks.append('明天')
         else:
@@ -269,7 +301,7 @@ def build_weather_json(lut1_coord):
     }
 
     # city 字段：用逆地理编码获取可读地点（降级可用 lut1 原始值）
-    city_name = get_gaode_regeo_from_coord(f"{lon},{lat}") or ''
+    city_name = get_gaode_regeo_from_coord(f"{lon},{lat}") or lut1_coord
     resp['city'] = city_name
 
     # message 优先预警 -> 降水摘要 -> 默认
@@ -286,9 +318,9 @@ def build_weather_json(lut1_coord):
         message = f"今天{now_text}，适合出行"
     resp['message'] = message
 
-    resp['year'] = datetime.now().strftime('%Y年%m月%d日 %A').replace('Monday','星期一').replace('Tuesday','星期二').replace('Wednesday','星期三').replace('Thursday','星期四').replace('Friday','星期五').replace('Saturday','星期六').replace('Sunday','星期日')
+    resp['year'] = weather_now().strftime('%Y年%m月%d日 %A').replace('Monday','星期一').replace('Tuesday','星期二').replace('Wednesday','星期三').replace('Thursday','星期四').replace('Friday','星期五').replace('Saturday','星期六').replace('Sunday','星期日')
     resp['nongli'] = get_lunar_date()
-    resp['t'] = datetime.now().strftime('DATE: %a,%d %b %Y %H:%M:%S')
+    resp['t'] = weather_now().strftime('DATE: %a,%d %b %Y %H:%M:%S')
     resp['status'] = 'ok'
     return resp
 
@@ -296,6 +328,24 @@ def build_weather_json(lut1_coord):
 # ======= HTTP Handler =======
 class DynamicWeatherHandler(BaseHTTPRequestHandler):
     server_version = "DynamicWeather/1.1"
+
+    def date_time_string(self, timestamp=None):
+        if timestamp is None:
+            timestamp = CLOCK.peek()
+        return formatdate(timeval=timestamp, usegmt=True)
+
+    def log_date_time_string(self):
+        epoch = CLOCK.peek()
+        date = datetime.fromtimestamp(epoch) if epoch is not None else datetime.now()
+        return date.strftime('%d/%b/%Y %H:%M:%S')
+
+    def send_json(self, status_code, payload):
+        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        self.send_response(status_code)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
 
     def do_POST(self):
         parsed = urlparse(self.path)
@@ -331,22 +381,19 @@ class DynamicWeatherHandler(BaseHTTPRequestHandler):
         lut1_raw = form.get('lut1','').strip()
         # lut1 有可能是地名（如 "Beijing"）或经纬度 "116.31,39.95"
         lut1_coord = None
-        if ',' in lut1_raw:
-            parts = [p.strip() for p in lut1_raw.split(',')]
-            if len(parts) == 2:
-                try:
-                    float(parts[0]); float(parts[1])
-                    lut1_coord = f"{parts[0]},{parts[1]}"
-                except Exception:
-                    lut1_coord = None
-        if not lut1_coord and lut1_raw:
-            # 尝试把地名转为坐标
+        if ',' in lut1_raw or '，' in lut1_raw:
+            try:
+                lut1_coord = normalize_coordinates(lut1_raw)
+            except (ValueError, TypeError):
+                self.send_json(400, {"status": "error", "message": "坐标无效，请填写经度,纬度"})
+                return
+        elif lut1_raw:
             loc = geocode_place_to_coord(lut1_raw)
             if loc:
-                lut1_coord = loc
-            else:
-                logv(f"无法把 lut1 ({lut1_raw}) 转为坐标，使用默认坐标。")
-                lut1_coord = '116.38,39.91'
+                lut1_coord = normalize_coordinates(loc)
+        if not lut1_coord:
+            self.send_json(400, {"status": "error", "message": "无法解析城市，请填写经度,纬度"})
+            return
 
         lut4 = form.get('lut4','')
         bssid = form.get('bssid','')
@@ -355,7 +402,7 @@ class DynamicWeatherHandler(BaseHTTPRequestHandler):
         # 追加写入 request_log.txt
         try:
             with open('request_log.txt','a', encoding='utf-8') as f:
-                f.write(f"[{datetime.now().isoformat()}] lut4={lut4}, bssid={bssid}, ssid={ssid}, raw_lut1={lut1_raw}\n")
+                f.write(f"[{weather_now().isoformat()}] lut4={lut4}, bssid={bssid}, ssid={ssid}, raw_lut1={lut1_raw}\n")
         except Exception as e:
             logv(f"写入 request_log.txt 失败: {e}")
 
@@ -364,7 +411,8 @@ class DynamicWeatherHandler(BaseHTTPRequestHandler):
             weather_json = build_weather_json(lut1_coord)
         except Exception as e:
             logv(f"生成天气 JSON 异常: {e}")
-            weather_json = {**MOCK_RESPONSE, 'message': f'生成天气失败: {e}'}
+            self.send_json(503, {"status": "error", "message": str(e)})
+            return
 
         resp_text = json.dumps(weather_json, ensure_ascii=False)
         resp_bytes = resp_text.encode('utf-8')
@@ -380,20 +428,39 @@ class DynamicWeatherHandler(BaseHTTPRequestHandler):
 
 # ======= run server =======
 
-def run(host='0.0.0.0', port=8000):
+def run(host='0.0.0.0', port=8010):
     logging.basicConfig(level=logging.INFO, format='%(message)s')
+    try:
+        CLOCK.synchronize(force=True)
+    except TimeSyncError as exc:
+        logging.warning('[ntp] startup time unavailable: %s', exc)
+    CLOCK.start()
     httpd = HTTPServer((host, port), DynamicWeatherHandler)
     logging.info(f"🌤 动态天气服务器已启动：http://{host}:{port} (POST /weather.php)")
     try:
         httpd.serve_forever()
     except KeyboardInterrupt:
         logging.info('Shutting down...')
+    finally:
+        CLOCK.stop()
         httpd.server_close()
 
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser()
     parser.add_argument('--host', default='0.0.0.0')
-    parser.add_argument('--port', type=int, default=8000)
+    parser.add_argument('--port', type=int, default=8010)
+    parser.add_argument('--check', action='store_true', help='验证真实天气接口后退出')
+    parser.add_argument('--location', default='120.2889,36.3357')
+    parser.add_argument('--sync-time', action='store_true', help='通过 Python NTP 校准应用时间后退出')
     args = parser.parse_args()
-    run(args.host, args.port)
+    if args.sync_time:
+        logging.basicConfig(level=logging.INFO, format='%(message)s')
+        CLOCK.synchronize(force=True)
+        print(json.dumps(CLOCK.status(), ensure_ascii=False))
+    elif args.check:
+        result = build_weather_json(normalize_coordinates(args.location))
+        print(json.dumps({"status": result['status'], "city": result['city'], "now": result['now'],
+                          "forecast_days": len(result['daily']['tmin'].split(','))}, ensure_ascii=False))
+    else:
+        run(args.host, args.port)
