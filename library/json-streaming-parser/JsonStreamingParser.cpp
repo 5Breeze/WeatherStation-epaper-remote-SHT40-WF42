@@ -271,7 +271,7 @@ void JsonStreamingParser::startKey() {
   }
 
 void JsonStreamingParser::endObject() {
-    int popped = stack[stackPos];
+    int popped = stack[stackPos - 1];
     stackPos--;
     if (popped != STACK_OBJECT) {
       // throw new ParsingError($this->_line_number, $this->_char_number,
@@ -279,7 +279,7 @@ void JsonStreamingParser::endObject() {
     }
     myListener->endObject();
     state = STATE_AFTER_VALUE;
-    if (stackPos == -1) {
+    if (stackPos == 0) {
       endDocument();
     }
   }
