@@ -203,6 +203,7 @@ void heweatherclient::update()
     "&ssid=" + formEncode(ssid) + "&epd_type=" + formEncode(epd_type);
   const uint32_t started = millis();
   const int status = http.POST(body);
+  Serial.printf("[weather] HTTP=%d length=%d heap=%u\n", status, http.getSize(), ESP.getFreeHeap());
   if (status != HTTP_CODE_OK || http.getSize() > 16384 ||
       http.header("Transfer-Encoding").length() > 0) { http.end(); return; }
   JsonStreamingParser parser;
@@ -223,5 +224,6 @@ void heweatherclient::update()
   }
   timeout = !(documentComplete && now_tmp.length() && now_cond_index.length() &&
               tmin_array.length() && tmax_array.length());
+  Serial.printf("[weather] bytes=%d complete=%u valid=%u\n", received, documentComplete, !timeout);
   http.end();
 }

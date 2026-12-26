@@ -288,23 +288,25 @@ uint8_t readRegister(uint8_t reg) {
 
 // Every boot refreshes. EN is a hardware reset, so it must never be skipped
 // because of a retained RTC counter, low-battery flag, or pending partial refresh.
-void sleepFor(uint32_t seconds)
+void sleepFor(uint32_t seconds, const char* reason)
 {
+  Serial.printf("[sleep] reason=%s seconds=%lu voltage=%.3fV\n", reason,
+                static_cast<unsigned long>(seconds), global_voltage);
   if (displayInitialized) EPD.deepsleep();
   WiFi.mode(WIFI_OFF);
   // Exceeding the RTC hardware limit can disable timed wake completely.
   const uint64_t requested = uint64_t(seconds) * 1000000ULL;
   const uint64_t maximum = ESP.deepSleepMax() - 1000000ULL;
+  Serial.flush();
   ESP.deepSleep(requested < maximum ? requested : maximum, WAKE_RF_DEFAULT);
   while (true) delay(1000);
 }
 
 void setup()
 {
-#if debug
-  Serial.begin(115200);
-  Serial.println(ESP.getResetReason());
-#endif
+  Serial.begin(74880); // Match ROM boot logs so one baud rate captures all stages.
+  Serial.println("\n[boot] WF42 diagnostic 8010");
+  Serial.printf("[boot] reset=%s heap=%u\n", ESP.getResetReason().c_str(), ESP.getFreeHeap());
   pinMode(CS, OUTPUT);
   pinMode(DC, OUTPUT);
   pinMode(RST, OUTPUT);
@@ -319,7 +321,12 @@ void setup()
   WiFi.persistent(false);
   WiFi.mode(WIFI_STA);
 
-  if (!LittleFS.begin()) sleepFor(RETRY_SECONDS);
+  Serial.println("[fs] mounting LittleFS (auto-format disabled)");
+  LittleFSConfig fsConfig;
+  fsConfig.setAutoFormat(false);
+  LittleFS.setConfig(fsConfig);
+  if (!LittleFS.begin()) sleepFor(RETRY_SECONDS, "filesystem_mount_failed");
+  Serial.println("[fs] mounted");
   bool configured = false;
   if (LittleFS.exists("/config.json")) {
     File configFile = LittleFS.open("/config.json", "r");
@@ -336,42 +343,55 @@ void setup()
       configured = wifi_ssid.length() > 0 && city.length() > 0;
     }
   }
+  Serial.printf("[config] valid=%u font12=%u icon32=%u icon80=%u\n", configured,
+                LittleFS.exists("/font12"), LittleFS.exists("/weathericon32"),
+                LittleFS.exists("/weathericon80"));
   // Keep old config files readable, but WF42 uses full weather refresh only.
   if (sleeptime < 60 || sleeptime > 24 * 60) sleeptime = 60;
   get_batt();
+  Serial.printf("[battery] %.3fV\n", global_voltage);
   // Check actual voltage on each boot; never latch a permanent sleep flag.
-  if (global_voltage <= 3.6) sleepFor(RETRY_SECONDS);
+  if (global_voltage <= 3.6) sleepFor(RETRY_SECONDS, "battery_below_3.6V");
 
   bool faceUp = false;
-  if (initLIS2DW12() && triggerSingleConversion() && waitForDataReady() &&
-      readAcceleration(&accX, &accY, &accZ)) faceUp = accZ > 0.8;
+  const bool accelOk = initLIS2DW12() && triggerSingleConversion() && waitForDataReady() &&
+                       readAcceleration(&accX, &accY, &accZ);
+  if (accelOk) faceUp = accZ > 0.8;
+  Serial.printf("[sensor] accelerometer=%u z=%.3f face_up=%u\n", accelOk, accZ, faceUp);
   // Retain the existing face-up configuration gesture and first-boot portal.
   if (!configured || faceUp) StartPortal();
-  if (wifi_ssid.length() == 0 || city.length() == 0) sleepFor(RETRY_SECONDS);
+  if (wifi_ssid.length() == 0 || city.length() == 0) sleepFor(RETRY_SECONDS, "missing_config");
 
   WiFi.softAPdisconnect(true);
   WiFi.mode(WIFI_STA);
+  Serial.println("[wifi] connecting (15 second deadline)");
   WiFi.begin(wifi_ssid.c_str(), wifi_password.c_str());
   const uint32_t started = millis();
   while (WiFi.status() != WL_CONNECTED && millis() - started < WIFI_TIMEOUT_MS) {
     delay(100);
   }
   // Preserve the last screen on failure, and retry with RF enabled in one hour.
-  if (WiFi.status() != WL_CONNECTED) sleepFor(RETRY_SECONDS);
+  Serial.printf("[wifi] status=%d\n", int(WiFi.status()));
+  if (WiFi.status() != WL_CONNECTED) sleepFor(RETRY_SECONDS, "wifi_failed");
+  Serial.printf("[wifi] ip=%s\n", WiFi.localIP().toString().c_str());
 
   heweather.city = city;
   heweather.client_name = client_name;
   heweather.bssid = WiFi.BSSIDstr();
   heweather.ssid = WiFi.SSID();
   heweather.epd_type = "8";
+  Serial.printf("[weather] requesting %s/weather.php\n", server);
   updateData();
-  if (heweather.timeout) sleepFor(RETRY_SECONDS);
+  if (heweather.timeout) sleepFor(RETRY_SECONDS, "weather_failed");
+  Serial.println("[display] drawing weather");
   updatedisplay();
+  Serial.println("[display] weather refresh complete");
 }
 
 void loop()
 {
-  sleepFor(lowBattery ? RETRY_SECONDS : uint32_t(sleeptime) * 60UL);
+  sleepFor(lowBattery ? RETRY_SECONDS : uint32_t(sleeptime) * 60UL,
+           lowBattery ? "battery_low_after_refresh" : "refresh_complete");
 }
 
 bool safeReadSHT4x(float &temperature, float &humidity) {
@@ -500,6 +520,7 @@ void get_batt()
   long sum = 0;
 
   ADC_ON;
+  delay(20); // Let the switched divider settle before sampling.
   for (int i = 0; i < 100; i++)
     sum += analogRead(A0);
   voltage = (float)sum * 5.7 / 102400;
@@ -811,7 +832,9 @@ void StartPortal()
   delay(10);
   WiFi.mode(WIFI_AP_STA);
   delay(10);
-  WiFi.softAP("Epaper Weather Station", "", 11, 0, 4);
+  const bool apStarted = WiFi.softAP("Epaper Weather Station", "", 11, 0, 4);
+  Serial.printf("[portal] started=%u ip=%s timeout=300s\n", apStarted,
+                WiFi.softAPIP().toString().c_str());
   delay(10);
   web.on("/", handleRoot);
   web.on("/index", handleRoot);
@@ -837,6 +860,7 @@ void StartPortal()
       break;
     }
   }
-  if (!exit_portal) sleepFor(RETRY_SECONDS);
+  if (!exit_portal) sleepFor(RETRY_SECONDS, "portal_timeout");
+  Serial.println("[portal] closed; continuing weather update");
   web.stop();
 }
